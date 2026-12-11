@@ -1,0 +1,44 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>moc3 pose viewer</title>
+<style>html, body { margin: 0; background: #dfe3ea; overflow: hidden; } canvas { display: block; }</style>
+<script src="/vendor/live2dcubismcore.min.js"></script>
+<script src="/vendor/pixi-6.5.10.min.js"></script>
+<script src="/vendor/pixi-live2d-display-0.4.0.cubism4.min.js"></script>
+</head>
+<body>
+<script>
+// Renders the exported model at exactly the parameter values it is given: no idle motion, blink, breath or physics.
+window.__ready = false;
+window.__error = null;
+(async () => {
+  try {
+    const q = new URLSearchParams(location.search);
+    const w = parseInt(q.get('w'), 10), h = parseInt(q.get('h'), 10);
+    const app = new PIXI.Application({ width: w, height: h, backgroundColor: 0xdfe3ea, antialias: true, preserveDrawingBuffer: true, resolution: 1 });
+    document.body.appendChild(app.view);
+    const model = await PIXI.live2d.Live2DModel.from(q.get('model'), { autoInteract: false, autoUpdate: false });
+    const scale = Math.min(w / model.width, h / model.height);
+    model.scale.set(scale);
+    model.x = (w - model.width) / 2;
+    model.y = (h - model.height) / 2;
+    app.stage.addChild(model);
+    const core = model.internalModel.coreModel, raw = core._model, p = raw.parameters;
+    window.__params = Array.from(p.ids).map((id, i) => ({ id, min: p.minimumValues[i], max: p.maximumValues[i], def: p.defaultValues[i] }));
+    window.setPose = (pose) => {
+      for (let i = 0; i < p.count; i++) {
+        const v = pose[p.ids[i]] ?? p.defaultValues[i];
+        p.values[i] = Math.min(p.maximumValues[i], Math.max(p.minimumValues[i], v));
+      }
+      core.update();
+      app.renderer.render(app.stage);
+    };
+    window.setPose({});
+    window.__ready = true;
+  } catch (e) { window.__error = String(e && e.stack ? e.stack : e); }
+})();
+</script>
+</body>
+</html>
