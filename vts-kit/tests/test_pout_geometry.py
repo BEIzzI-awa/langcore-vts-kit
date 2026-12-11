@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
-from pout_geometry import measure, registered_mirror_iou, vertex_deltas
+from pout_geometry import identity_correspondence, measure, registered_mirror_iou, vertex_deltas
 
 
 REST = np.array([[0., 0.], [32., 0.], [32., 32.], [0., 32.]])
@@ -109,6 +109,28 @@ class SilhouetteTests(unittest.TestCase):
         self.assertLess(registered_mirror_iou(silhouette(left), silhouette(right * [1, 1.4])), .85)
         with self.assertRaisesRegex(ValueError, 'mirror IoU unavailable'):
             registered_mirror_iou(silhouette(left), measure(right, UV, TRI, atlas))
+
+    def test_identity_correspondence_requires_unique_like_indexed_vertices(self):
+        rest = np.array([[0., 0.], [4., .3], [8., 0.], [9., 4.], [7., 8.],
+                         [3., 9.], [-.5, 6.], [-1., 2.], [2.5, 4.5]])
+        transform = np.array([[138., -8.], [.5, 109.]])
+        core = rest @ transform + [-69, -1096]
+        report = identity_correspondence(rest, core)
+        self.assertTrue(report['supported'], report)
+        self.assertEqual(report['mapping'], list(range(9)))
+        self.assertLess(report['max_residual_px'], 1e-8)
+        self.assertGreater(report['runner_up_max_residual_px'], .5)
+
+        # A real exporter permutation is detectable, but this implementation
+        # deliberately refuses automatic remapping instead of guessing it.
+        permuted = identity_correspondence(rest, core[[2, 1, 0, 5, 4, 3, 8, 7, 6]])
+        self.assertFalse(permuted['supported'])
+        self.assertIn('not identity', permuted['reason'])
+
+        # A square has affine symmetries: zero error alone is not identity proof.
+        square = identity_correspondence(REST, REST @ transform + [20, 30])
+        self.assertFalse(square['supported'])
+        self.assertTrue('ambiguous' in square['reason'] or 'not identity' in square['reason'])
 
     def test_refuse_invalid_or_unreliable_measurements(self):
         a = disk()

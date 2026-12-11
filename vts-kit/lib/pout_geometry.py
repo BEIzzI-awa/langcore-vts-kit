@@ -5,6 +5,7 @@ suitability. Failure to measure or invert a reliable local response is a skip,
 not a reason to fall back to a mesh bounding box.
 """
 import math
+from itertools import combinations, permutations
 
 import numpy as np
 
@@ -186,3 +187,115 @@ def vertex_deltas(rest, active_scale, posed, measurement, *, full_pose):
     shift[:, 0] = (-2 * cov[0, 1] / cov[1, 1]) * (p[:, 1] - center[1])
     full_normalized_delta = np.linalg.solve(b.T, shift.T).T
     return full_normalized_delta * (full_bounds / active_bounds)
+
+
+def _assignment(cost):
+    """Minimum-cost square assignment in O(n^3), without a SciPy dependency."""
+    n = len(cost)
+    u, v = np.zeros(n + 1), np.zeros(n + 1)
+    p, way = np.zeros(n + 1, dtype=int), np.zeros(n + 1, dtype=int)
+    for i in range(1, n + 1):
+        p[0] = i
+        j0 = 0
+        minv = np.full(n + 1, np.inf)
+        used = np.zeros(n + 1, dtype=bool)
+        while True:
+            used[j0] = True
+            i0 = p[j0]
+            delta, j1 = np.inf, 0
+            for j in range(1, n + 1):
+                if used[j]:
+                    continue
+                cur = cost[i0 - 1, j - 1] - u[i0] - v[j]
+                if cur < minv[j]:
+                    minv[j], way[j] = cur, j0
+                if minv[j] < delta:
+                    delta, j1 = minv[j], j
+            for j in range(n + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+    result = np.full(n, -1, dtype=int)
+    for j in range(1, n + 1):
+        result[p[j] - 1] = j - 1
+    if len(set(result.tolist())) != n:
+        raise ValueError('invalid vertex assignment')
+    return result
+
+
+def _refine_affine(rest, core, initial):
+    """Alternating affine fit and assignment; every source triple hypothesis is tried."""
+    mapping = np.asarray(initial, dtype=int)
+    homogeneous = np.c_[rest, np.ones(len(rest))]
+    for _ in range(6):
+        transform = np.linalg.lstsq(homogeneous, core[mapping], rcond=None)[0]
+        predicted = homogeneous @ transform
+        cost = np.linalg.norm(predicted[:, None, :] - core[None, :, :], axis=2) ** 2
+        updated = _assignment(cost)
+        if np.array_equal(updated, mapping):
+            break
+        mapping = updated
+    transform = np.linalg.lstsq(homogeneous, core[mapping], rcond=None)[0]
+    residual = np.linalg.norm(homogeneous @ transform - core[mapping], axis=1)
+    return mapping, transform, residual
+
+
+def identity_correspondence(rest, core):
+    """Prove like-indexed rest/Core vertices, or return supported=False.
+
+    A single equal vertex count or triangle list is not evidence. All affine
+    hypotheses generated from a maximally non-collinear native triple are
+    assigned globally. Only a low-error identity permutation with a clearly
+    worse runner-up is accepted. The small vertex budget keeps exhaustive
+    three-point hypothesis generation bounded; larger meshes safely skip.
+    """
+    r, c = _points(rest, 'rest'), _points(core, 'core')
+    if r.shape != c.shape or not 3 <= len(r) <= 12:
+        raise ValueError('identity correspondence needs matching 3–12 vertex arrays')
+    n = len(r)
+    homogeneous = np.c_[r, np.ones(n)]
+    anchors = max(combinations(range(n), 3), key=lambda tri: abs(np.linalg.det(homogeneous[list(tri)])))
+    if abs(np.linalg.det(homogeneous[list(anchors)])) < 1e-10:
+        raise ValueError('degenerate native mesh coordinates')
+    source = homogeneous[list(anchors)]
+    candidates = {}
+    for target in permutations(range(n), 3):
+        transform = np.linalg.solve(source, c[list(target)])
+        if not np.isfinite(transform).all() or np.linalg.cond(transform[:2]) > 1e4:
+            continue
+        predicted = homogeneous @ transform
+        cost = np.linalg.norm(predicted[:, None, :] - c[None, :, :], axis=2) ** 2
+        mapping, transform, residual = _refine_affine(r, c, _assignment(cost))
+        key = tuple(mapping.tolist())
+        score = float(np.max(residual))
+        if key not in candidates or score < candidates[key][0]:
+            candidates[key] = (score, float(np.sqrt(np.mean(residual ** 2))), transform)
+    if not candidates:
+        raise ValueError('no finite rest-to-Core affine correspondence')
+    rows = sorted((score, rms, key, transform) for key, (score, rms, transform) in candidates.items())
+    best, runner = rows[0], rows[1]
+    score, rms, mapping, transform = best
+    result = {'mapping': list(mapping), 'max_residual_px': score, 'rms_residual_px': rms,
+              'runner_up_mapping': list(runner[2]), 'runner_up_max_residual_px': runner[0],
+              'transform': transform.tolist(), 'anchors': list(anchors),
+              'candidate_permutations': len(rows)}
+    if mapping != tuple(range(n)):
+        result.update(supported=False, reason='exported vertex order is not identity; automatic remapping is disabled')
+    elif score > .05:
+        result.update(supported=False, reason=f'rest-to-Core affine residual {score:.4f}px exceeds .05px')
+    elif runner[0] < max(.5, 10 * score):
+        result.update(supported=False, reason='vertex correspondence is ambiguous under the native affine symmetry')
+    else:
+        result.update(supported=True, reason='unique low-residual identity correspondence')
+    return result

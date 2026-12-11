@@ -143,6 +143,10 @@ def build(package, parts_json, psd, run, tool, pout_yaw=False):
         pout = steps.rig_pout(c, meshes, rows)
         if pout:
             log("   嘟嘴图层：", json.dumps(pout, ensure_ascii=False))
+        if pout and pout_yaw and pout.get('size_axis'):
+            from pout_yaw import correct
+            pout['yaw'] = correct(c, meshes[st.POUT_LAYER], run / 'work', tool)
+            log("   嘟嘴转向临时会话验证：", json.dumps(pout['yaw'], ensure_ascii=False))
         c.call("project_save_as", {"state": c.state(), "path": str(run / "model.psd2live")})
 
         ov = c.call("workspace_overview", {"limit": 200})[0]
@@ -170,9 +174,6 @@ def build(package, parts_json, psd, run, tool, pout_yaw=False):
                 render_sheets(c, run, [0, 0, cw, ch], names={name}, extra={name: poses[n:n + 9]})
 
         losses = steps.export_vts(c, run / "export")
-        if pout and pout_yaw and pout.get('size_axis'):
-            from pout_yaw import diagnose
-            pout['yaw'] = diagnose(c, meshes[st.POUT_LAYER], run / 'export', run / 'work' / 'pout-yaw')
         log(f"   导出完成，导出报告里的损失 {len(losses)} 条：",
             dict(collections.Counter(f"{x['feature']}/{x['handling']}" for x in losses)))
         layer_names = {layer["name"] for layer in paged(c, "layers")}
@@ -198,7 +199,8 @@ def main():
     ap.add_argument("--name")
     ap.add_argument("--install", action="store_true")
     ap.add_argument("--no-sheets", action="store_true")
-    ap.add_argument("--pout-yaw", action="store_true", help="只检查导出模型的嘟嘴转头轮廓，不自动修正")
+    ap.add_argument("--pout-yaw", action="store_true",
+                    help="在独立临时会话中校准、修正并读回验证适合的嘟嘴转向；不安全则跳过")
     args = ap.parse_args()
 
     package = Path(args.package).resolve()
@@ -256,7 +258,8 @@ def main():
                  json.dumps(gate, ensure_ascii=False))
         if args.pout_yaw:
             yaw = (built['pout'] or {}).get('yaw', {'status': 'skipped', 'reason': 'Missing pout, anchor or size axis'})
-            step('pout-yaw', '嘟嘴转头轮廓诊断（未自动修正）', 'skipped', json.dumps(yaw, ensure_ascii=False))
+            yaw_status = {'applied': 'pass', 'rejected': 'warn', 'skipped': 'skipped'}.get(yaw.get('status'), 'fail')
+            step('pout-yaw', '嘟嘴转头修正（独立会话校准与读回）', yaw_status, json.dumps(yaw, ensure_ascii=False))
         if built["guessed"]:
             step("tags", "图层归类", "warn", f"{len(built['guessed'])} 个图层的 ID 不在规则里，是按分组和位置猜的："
                  + "、".join(f"{row['layer']}→{'+'.join(row['tags'])}" for row in built["guessed"])
