@@ -1,6 +1,8 @@
 """The PSD2Live part of the route, as steps that take an open PSD2Live client."""
 import collections
+import itertools
 import json
+import math
 import re
 from pathlib import Path
 
@@ -126,17 +128,145 @@ def bind_like(c, mesh_id, model_mesh_id, in_front=True):
             "model_draw_order": order}
 
 
-def rig_pout(c, meshes):
-    """Bind the studio's pout layer to the closed mouth and give it a size parameter.
+POUT_FADE_KEYS = ((0.0, 1.0), (0.45, 1.0), (0.5, 0.0), (1.0, 0.0))
+POUT_SHOW_KEYS = ((0.0, 0.0), (0.45, 0.0), (0.5, 1.0), (1.0, 1.0))
 
-    Returns None when the character has no pout layer or no closed mouth, otherwise what was done.
-    """
+
+def _ordinary_mouth_meshes(meshes, rows):
+    """Return only rule-classified Studio mouth meshes, never guessed/custom/pout objects."""
+    result = []
+    for row in rows or []:
+        tags = set(row.get("tags") or [])
+        layer = row.get("layer")
+        if (row.get("how") == "rule" and "mouth" in tags and "studio_pout" not in tags
+                and layer != st.POUT_LAYER and layer in meshes):
+            result.append((layer, meshes[layer]))
+    return result
+
+
+def _validated_axes(info, *, allow_pucker=False):
+    """Return a single finite, non-empty opacity track's normalized axes."""
+    tracks = [ch for ch in info.get("channels") or [] if ch.get("channel") == "opacity"]
+    if len(tracks) != 1:
+        raise ValueError("missing or ambiguous opacity track")
+    axes = tracks[0].get("axes") or {}
+    if not isinstance(axes, dict):
+        raise ValueError("opacity axes are not an object")
+    result = {}
+    for name, values in axes.items():
+        if not isinstance(name, str) or not name or (name == st.POUT_TOGGLE and not allow_pucker):
+            raise ValueError("unsupported opacity axis")
+        if not isinstance(values, (list, tuple)) or not values:
+            raise ValueError(f"opacity axis {name} is empty")
+        try:
+            numbers = [float(v) for v in values]
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"opacity axis {name} is non-numeric") from exc
+        if any(not math.isfinite(v) for v in numbers) or len(set(numbers)) != len(numbers):
+            raise ValueError(f"opacity axis {name} contains invalid or duplicate values")
+        result[name] = sorted(numbers)
+    return result
+
+
+def _opacity_axes(info):
+    """Return ordinary mouth opacity axes, rejecting unsafe/ambiguous tracks."""
+    axes = _validated_axes(info)
+    if st.POUT_TOGGLE in axes:
+        raise ValueError("ordinary mouth already has a pucker opacity axis")
+    return axes
+
+
+def _pout_opacity_ready(info):
+    """Validate that the pout opacity can be keyed only by its pucker toggle."""
+    tracks = [ch for ch in info.get("channels") or [] if ch.get("channel") == "opacity"]
+    if not tracks:
+        return {}
+    axes = _validated_axes(info, allow_pucker=True)
+    if axes:
+        if st.POUT_TOGGLE in axes:
+            raise ValueError("pout opacity already has a pucker opacity track")
+        raise ValueError("pout opacity has unsupported axes")
+    return axes
+
+
+def _opacity_gate_changes(c, meshes, rows, pout):
+    """Build channel-only keyform edits while snapshotting every existing opacity key combination."""
+    normal = _ordinary_mouth_meshes(meshes, rows)
+    if not normal:
+        raise ValueError("no confidently classified ordinary mouth meshes")
+    pout_info = c.call("workspace_inspect", {"target": f"mesh:{pout}"})[0]
+    _pout_opacity_ready(pout_info)
+    changes = []
+    inspected = []
+    for layer, mesh in normal:
+        target = f"mesh:{mesh}"
+        info = c.call("workspace_inspect", {"target": target})[0]
+        try:
+            axes = _opacity_axes(info)
+            tracks = [ch for ch in info.get("channels") or [] if ch.get("channel") == "opacity"]
+            static_alpha = float(tracks[0].get("value", 1.0))
+        except (TypeError, ValueError, IndexError) as exc:
+            raise ValueError(f"{layer}: invalid opacity track: {exc}") from exc
+        if not math.isfinite(static_alpha) or not 0 <= static_alpha <= 1:
+            raise ValueError(f"{layer}: opacity static value is outside 0..1")
+        inspected.append({"layer": layer, "mesh": mesh, "axes": axes, "static_alpha": static_alpha})
+        names = list(axes)
+        combos = itertools.product(*(axes[name] for name in names)) if names else [None]
+        for values in combos:
+            source = dict(zip(names, values)) if values is not None else {}
+            # Snapshot the original opacity channel only. Geometry and other channels are not copied.
+            for pucker, factor in POUT_FADE_KEYS:
+                key = {**source, st.POUT_TOGGLE: pucker}
+                if factor == 1.0 and source:
+                    changes.append({"op": "copy", "target": target, "from": source, "key": key,
+                                    "channels": ["opacity"]})
+                else:
+                    changes.append({"op": "set", "target": target, "key": key,
+                                    "channels": {"opacity": static_alpha * factor}})
+    changes.extend({"op": "set", "target": f"mesh:{pout}", "key": {st.POUT_TOGGLE: pucker},
+                    "channels": {"opacity": opacity}} for pucker, opacity in POUT_SHOW_KEYS)
+    return inspected, changes
+
+
+def _apply_keyforms_batched(c, changes, batch_size=128):
+    """Apply opacity edits in bounded requests; report partial writes because MCP has no rollback."""
+    if not changes:
+        raise ValueError("no opacity keyform edits were generated")
+    applied = 0
+    for start in range(0, len(changes), batch_size):
+        batch = changes[start:start + batch_size]
+        try:
+            c.edit("keyform_apply", changes=batch)
+        except Exception as exc:
+            return {"status": "partial" if applied else "failed", "applied": applied,
+                    "total": len(changes), "error": f"batch {start // batch_size + 1}: {str(exc)[:300]}"}
+        applied += len(batch)
+    return {"status": "applied", "applied": applied, "total": len(changes)}
+
+
+def rig_pout_opacity(c, meshes, rows, pout):
+    """Gate ordinary Studio mouth opacity against the separate pout layer without touching geometry."""
+    try:
+        inspected, changes = _opacity_gate_changes(c, meshes, rows, pout)
+        write = _apply_keyforms_batched(c, changes)
+        return {**write, "normal_meshes": inspected, "changes": len(changes)}
+    except Exception as exc:
+        return {"status": "skipped", "error": str(exc)[:300], "changes": 0}
+
+
+def rig_pout(c, meshes, rows=None):
+    """Bind pout only after opacity preflight; fail before export on any unsafe/partial gate."""
     pout, anchor = meshes.get(st.POUT_LAYER), meshes.get(st.POUT_ANCHOR_LAYER)
     if not pout or not anchor:
         return None
+    # Inspect every affected track before changing parent, size, or opacity state.
+    try:
+        inspected, changes = _opacity_gate_changes(c, meshes, rows, pout)
+    except Exception as exc:
+        raise ValueError(f"pout opacity preflight failed: {str(exc)[:300]}") from exc
+
     done = {"bound": bind_like(c, pout, anchor), "size_axis": None}
     scale = {"type": "scale", "factors": st.POUT_SMALL, "pivot": [0.5, 0.5]}
-    # the size shape is keyed on both states of the show/hide parameter when PSD2Live asks for that
     for keys in ([{st.POUT_TOGGLE: 0}, {st.POUT_TOGGLE: 1}], [None]):
         shapes = [{"target": f"mesh:{pout}", "value": 0, "operations": [scale], **({"key": k} if k else {})} for k in keys]
         try:
@@ -145,6 +275,13 @@ def rig_pout(c, meshes):
             break
         except Exception as exc:
             done["size_axis_error"] = str(exc)[:300]
+    if not done["size_axis"]:
+        raise ValueError("pout size axis authoring failed: " + str(done.get("size_axis_error", "unknown error")))
+
+    write = _apply_keyforms_batched(c, changes)
+    done["opacity_gate"] = {**write, "normal_meshes": inspected, "changes": len(changes)}
+    if write["status"] != "applied":
+        raise RuntimeError("pout opacity gate was not fully applied: " + str(write.get("error", write["status"])))
     return done
 
 
