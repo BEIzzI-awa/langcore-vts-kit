@@ -115,7 +115,7 @@ def rects(parts_json):
             "head": clamp(cx - 1.8 * d, ey - 2.5 * d, 3.6 * d, 3.6 * d)}
 
 
-def build(package, parts_json, psd, run, tool):
+def build(package, parts_json, psd, run, tool, pout_yaw=False):
     """The PSD2Live session. Returns what happened; raises when PSD2Live refuses a step."""
     from p2l_session import session
     from p2l_review import paged, render_sheets
@@ -140,9 +140,13 @@ def build(package, parts_json, psd, run, tool):
         log(f"   改成普通 ID {len(done)} 个，被拒 {len(refused)} 个")
 
         meshes = steps.meshes_by_layer(c)
-        pout = steps.rig_pout(c, meshes)
+        pout = steps.rig_pout(c, meshes, rows)
         if pout:
             log("   嘟嘴图层：", json.dumps(pout, ensure_ascii=False))
+        if pout and pout_yaw and pout.get('size_axis'):
+            from pout_yaw import correct
+            pout['yaw'] = correct(c, meshes[st.POUT_LAYER], run / 'work', tool)
+            log("   嘟嘴转向临时会话验证：", json.dumps(pout['yaw'], ensure_ascii=False))
         c.call("project_save_as", {"state": c.state(), "path": str(run / "model.psd2live")})
 
         ov = c.call("workspace_overview", {"limit": 200})[0]
@@ -195,6 +199,8 @@ def main():
     ap.add_argument("--name")
     ap.add_argument("--install", action="store_true")
     ap.add_argument("--no-sheets", action="store_true")
+    ap.add_argument("--pout-yaw", action="store_true",
+                    help="在独立临时会话中校准、修正并读回验证适合的嘟嘴转向；不安全则跳过")
     args = ap.parse_args()
 
     package = Path(args.package).resolve()
@@ -232,7 +238,7 @@ def main():
         # 1 PSD2Live ---------------------------------------------------------------------------
         log("\n1/6 PSD2Live：导入 PSD、打标签、生成绑定、导出")
         try:
-            built = build(package, parts_json, psd, run, kit_paths.find_psd2live())
+            built = build(package, parts_json, psd, run, kit_paths.find_psd2live(), pout_yaw=args.pout_yaw)
         finally:
             clean_work(run)
         problems = []
@@ -244,6 +250,16 @@ def main():
             problems.append("嘟嘴大小参数没加上：" + str(built["pout"].get("size_axis_error")))
         step("build", "PSD2Live 建模和导出", "fail" if problems else "pass",
              "；".join(problems) or f"参数 {built['counts']['parameters']}，变形器 {built['counts']['deformers']}，物理组 {built['counts']['physics']}")
+        if built["pout"]:
+            gate = built["pout"].get("opacity_gate") or {"status": "skipped", "error": "opacity gate did not run"}
+            gate_status = {"applied": "pass", "failed": "fail", "partial": "fail", "skipped": "warn"}.get(
+                gate.get("status"), "fail")
+            step("pout-opacity", "嘟嘴与普通嘴显隐互斥", gate_status,
+                 json.dumps(gate, ensure_ascii=False))
+        if args.pout_yaw:
+            yaw = (built['pout'] or {}).get('yaw', {'status': 'skipped', 'reason': 'Missing pout, anchor or size axis'})
+            yaw_status = {'applied': 'pass', 'rejected': 'warn', 'skipped': 'skipped'}.get(yaw.get('status'), 'fail')
+            step('pout-yaw', '嘟嘴转头修正（独立会话校准与读回）', yaw_status, json.dumps(yaw, ensure_ascii=False))
         if built["guessed"]:
             step("tags", "图层归类", "warn", f"{len(built['guessed'])} 个图层的 ID 不在规则里，是按分组和位置猜的："
                  + "、".join(f"{row['layer']}→{'+'.join(row['tags'])}" for row in built["guessed"])

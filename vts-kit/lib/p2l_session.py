@@ -11,7 +11,6 @@ import shutil
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
@@ -87,9 +86,14 @@ def session(work: Path, tool: Path, profile: str = "full", timeout: float = 180)
         port = sock.getsockname()[1]
     token = secrets.token_hex(24)
 
-    with tempfile.TemporaryDirectory(dir=work) as store:
+    # Python 3.13+ tempfile gives 0700 directories a private Windows ACL.
+    # Use a unique directory under this run's already isolated work directory
+    # so both the sandboxed launcher and PSD2Live inherit its access.
+    store = work / f"store-{secrets.token_hex(16)}"
+    store.mkdir()
+    try:
         tree = ProcessTree([str(tool / "PSD2Live.exe"), "mcp", "--port", str(port), "--token", token,
-                            "--store", store, "--profile", profile], cwd=work, env=env)
+                            "--store", str(store), "--profile", profile], cwd=work, env=env)
         client = None
         try:
             for _ in range(150):
@@ -110,3 +114,5 @@ def session(work: Path, tool: Path, profile: str = "full", timeout: float = 180)
                 with contextlib.suppress(Exception):
                     client.close()
             tree.stop()
+    finally:
+        shutil.rmtree(store, ignore_errors=True)
